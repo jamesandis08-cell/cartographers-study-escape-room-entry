@@ -1,108 +1,144 @@
-// The Cartographer's Study — escape room entry point (Node 22+, no dependencies).
-//
-//   node main.ts              hand the entry in: copy game/ and screenshots/ to
-//                             /output (MAKEFUN_OUTPUT_DIR overrides it locally)
-//                             and write dossier.json with the vendored make.fun
-//                             library, as the bounty scorer expects
-//   node main.ts --serve      serve the game at http://localhost:8080
-//   PORT=3000 node main.ts --serve
-//   node main.ts --selftest   verify the bundled game files are intact
-//
-// The game itself is fully static (game/index.html, inline CSS/JS/SVG,
-// WebAudio-synthesised sound) and needs no network access to play.
-// You can also just open game/index.html directly in a desktop browser.
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as http from 'node:http';
+import { buildDossier, type DossierCaps } from './vendor/makefun-game.ts';
 
-import { createServer } from "node:http";
-import { readFile } from "node:fs/promises";
-import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, normalize } from "node:path";
-import { fileURLToPath } from "node:url";
-import { buildDossier, type DossierCaps } from "./vendor/makefun-game.ts";
+const GAME_DIR = path.resolve(process.cwd(), 'game');
+const SCREENSHOTS_DIR = path.resolve(process.cwd(), 'screenshots');
+const OUT_DIR = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 
-const root: string = dirname(fileURLToPath(import.meta.url));
-const gameDir: string = join(root, "game");
-
-const MIME: Record<string, string> = {
-  ".html": "text/html; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".png": "image/png",
-  ".svg": "image/svg+xml",
-  ".json": "application/json",
+const CAPS: DossierCaps = {
+  text_max_bytes: 163840,
+  screenshots: { max: 4, max_bytes: 262144 },
+  game_max_files: 993,
+  game_max_bytes: 50331648,
+  game_path_max_bytes: 1000,
 };
 
-function selftest(): void {
-  const indexPath = join(gameDir, "index.html");
-  if (!existsSync(indexPath)) {
-    console.error("FAIL: game/index.html is missing");
+function ensureDir(dir: string) {
+  fs.mkdirSync(dir, { recursive: true });
+}
+
+function copyDir(src: string, dest: string) {
+  if (!fs.existsSync(src)) return;
+  ensureDir(dest);
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const s = path.join(src, entry.name);
+    const d = path.join(dest, entry.name);
+    if (entry.isDirectory()) copyDir(s, d);
+    else fs.copyFileSync(s, d);
+  }
+}
+
+function defaultRun() {
+  ensureDir(OUT_DIR);
+  copyDir(GAME_DIR, path.join(OUT_DIR, 'game'));
+  copyDir(SCREENSHOTS_DIR, path.join(OUT_DIR, 'screenshots'));
+
+  const result = buildDossier(OUT_DIR, CAPS);
+  const dossier = result && typeof (result as Promise<unknown>).then === 'function'
+    ? (result as Promise<unknown>)
+    : Promise.resolve(result);
+
+  dossier.then((d: unknown) => {
+    fs.writeFileSync(path.join(OUT_DIR, 'dossier.json'), JSON.stringify(d, null, 2));
+    console.log('Dossier written to', path.join(OUT_DIR, 'dossier.json'));
+  }).catch((err: unknown) => {
+    console.error('buildDossier failed:', err);
     process.exit(1);
-  }
-  const html = readFileSync(indexPath, "utf8");
-  const checks: Array<[string, boolean]> = [
-    ["single-file game present", html.length > 20000],
-    ["keypad lock wired", html.includes("KEYPAD_CODE")],
-    ["dial safe wired", html.includes("DIAL_CODE")],
-    ["inventory present", html.includes("renderInventory")],
-    ["no external resources", !/(src|href)\s*=\s*"https?:\/\//.test(html)],
-    ["screenshots bundled", existsSync(join(root, "screenshots"))],
-  ];
-  let ok = true;
-  for (const [name, pass] of checks) {
-    console.log(`${pass ? "PASS" : "FAIL"}  ${name}`);
-    ok = ok && pass;
-  }
-  process.exit(ok ? 0 : 1);
+  });
 }
 
-function handIn(): void {
-  const out = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-  mkdirSync(out, { recursive: true });
-  cpSync(gameDir, join(out, "game"), { recursive: true });
-  mkdirSync(join(out, "screenshots"), { recursive: true });
-  if (existsSync(join(root, "screenshots"))) {
-    cpSync(join(root, "screenshots"), join(out, "screenshots"), { recursive: true });
-  }
-  // The scorer's own caps: only text_max_bytes shapes the dossier bytes; the
-  // others refuse an entry the scorer would refuse.
-  const caps: DossierCaps = {
-    text_max_bytes: 163840,
-    screenshots: { max: 4, max_bytes: 262144 },
-    game_max_files: 993,
-    game_max_bytes: 50331648,
-    game_path_max_bytes: 1000,
-  };
-  writeFileSync(join(out, "dossier.json"), buildDossier(out, caps));
-  console.log(`Handed in: game/, screenshots/ and dossier.json written to ${out}`);
-}
+const MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript',
+  '.css': 'text/css',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.ico': 'image/x-icon',
+  '.txt': 'text/plain',
+};
 
-function serve(): void {
-  const port: number = Number(process.env.PORT ?? 8080);
-  const server = createServer(async (req, res) => {
+function serve() {
+  const root = process.cwd();
+  const server = http.createServer((req, res) => {
+    const raw = req.url === '/' || !req.url ? '/game/index.html' : req.url;
+    const normalized = path.normalize(raw);
+    if (normalized.startsWith('..') || path.isAbsolute(normalized) || normalized.includes('..')) {
+      res.statusCode = 403;
+      res.end('Forbidden');
+      return;
+    }
+    const filePath = path.resolve(root, normalized);
+    if (!filePath.startsWith(root + path.sep) && filePath !== root) {
+      res.statusCode = 403;
+      res.end('Forbidden');
+      return;
+    }
     try {
-      const url = new URL(req.url ?? "/", "http://localhost");
-      const rel = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
-      const filePath = normalize(join(gameDir, rel));
-      if (!filePath.startsWith(gameDir)) {
-        res.writeHead(403).end("Forbidden");
+      if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+        res.statusCode = 404;
+        res.end('Not found');
         return;
       }
-      const data = await readFile(filePath);
-      const ext = filePath.slice(filePath.lastIndexOf("."));
-      res.writeHead(200, { "Content-Type": MIME[ext] ?? "application/octet-stream" });
-      res.end(data);
+      const ext = path.extname(filePath).toLowerCase();
+      res.setHeader('Content-Type', MIME[ext] || 'application/octet-stream');
+      fs.createReadStream(filePath).pipe(res);
     } catch {
-      res.writeHead(404, { "Content-Type": "text/plain" }).end("Not found");
+      res.statusCode = 500;
+      res.end('Server error');
     }
   });
-  server.listen(port, () => {
-    console.log(`The Cartographer's Study — http://localhost:${port}`);
-  });
+  server.listen(8080, () => console.log('Static server on http://localhost:8080 (serving game/index.html)'));
 }
 
-if (process.argv.includes("--selftest")) {
-  selftest();
-} else if (process.argv.includes("--serve")) {
-  serve();
-} else {
-  handIn();
+function selftest() {
+  const gamePath = path.join(GAME_DIR, 'index.html');
+  let ok = true;
+
+  function check(name: string, needle: string) {
+    if (fs.existsSync(gamePath)) {
+      const src = fs.readFileSync(gamePath, 'utf8');
+      if (src.includes(needle)) {
+        console.log(`PASS: ${name}`);
+      } else {
+        console.log(`FAIL: ${name} (missing '${needle}')`);
+        ok = false;
+      }
+    } else {
+      console.log(`FAIL: ${name} (game/index.html missing)`);
+      ok = false;
+    }
+  }
+
+  if (!fs.existsSync(gamePath)) {
+    console.log('FAIL: game/index.html missing');
+    process.exit(1);
+  }
+
+  check('Lock 1 code 0725', '0725');
+  check('Lock 2 combo 8-5-3', '8-5-3');
+  check('Lock 2 digits 853', '853');
+  check('Win logic showWin', 'showWin');
+  check('Iron key item', 'iron key');
+  check('Win screen', 'Escape!');
+  check('Hint system', 'showHint');
+  check('Lamp toggle', 'toggleLamp');
+  check('Keypad handler', 'openKeypad');
+  check('Safe handler', 'openSafeModal');
+
+  if (ok) {
+    console.log('SELFTEST PASS');
+    process.exit(0);
+  } else {
+    console.log('SELFTEST FAIL');
+    process.exit(1);
+  }
 }
+
+const args = process.argv.slice(2);
+if (args.includes('--serve')) serve();
+else if (args.includes('--selftest')) selftest();
+else defaultRun();
